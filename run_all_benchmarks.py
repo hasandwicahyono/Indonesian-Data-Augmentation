@@ -1648,6 +1648,36 @@ if __name__ == "__main__":
         help="Run Joint 10-Aspect Multi-Task IndoBERT + Per-Aspect AIC + Anchor-Preserving Calibration on HoASA",
     )
     parser.add_argument(
+        "--hoasa_model_name",
+        type=str,
+        default="indobenchmark/indobert-base-p1",
+        help="Backbone encoder for --hoasa_multitask (e.g. 'indobenchmark/indobert-base-p1' or 'indobenchmark/indobert-large-p1')",
+    )
+    parser.add_argument(
+        "--hoasa_lr",
+        type=float,
+        default=4e-5,
+        help="Learning rate for --hoasa_multitask (default: 4e-5)",
+    )
+    parser.add_argument(
+        "--hoasa_max_len",
+        type=int,
+        default=128,
+        help="Max sequence length for --hoasa_multitask (default: 128)",
+    )
+    parser.add_argument(
+        "--hoasa_tail_target",
+        type=int,
+        default=80,
+        help="Minimum target sample count per aspect neg/pos tail via multi-task oversampling (0 to disable, default: 80)",
+    )
+    parser.add_argument(
+        "--hoasa_max_repeat",
+        type=int,
+        default=5,
+        help="Maximum duplication factor per review in multi-task tail oversampling (default: 5)",
+    )
+    parser.add_argument(
         "--no_pbar",
         action="store_true",
         default=False,
@@ -1705,8 +1735,13 @@ if __name__ == "__main__":
             ds_mt.train, ds_mt.aspect_cols, ds_mt.label_list, val_df=ds_mt.val, test_df=ds_mt.test
         )
         trainer = MultiTaskHoASATrainer(
-            epochs=args.epochs or 20,
+            model_name=args.hoasa_model_name,
+            max_len=args.hoasa_max_len,
+            epochs=args.epochs or 25,
             batch_size=args.batch_size or 16,
+            lr=args.hoasa_lr,
+            tail_target_count=args.hoasa_tail_target,
+            max_tail_repeat=args.hoasa_max_repeat,
             seed=args.seed,
             device=args.device,
         )

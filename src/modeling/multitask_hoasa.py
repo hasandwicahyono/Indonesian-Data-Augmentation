@@ -11,7 +11,11 @@ Combines:
 """
 
 from typing import Any, Dict, List, Optional, Tuple
+import math
 import numpy as np
+import pandas as pd
+
+from src.modeling.calibrator import AutoImbalanceCalibrator
 
 try:
     import torch
@@ -41,6 +45,52 @@ def _macro_f1_single(y_true: np.ndarray, y_pred: np.ndarray, valid_classes: Opti
     macro = float(np.mean(list(per_class.values()))) if per_class else 0.0
     acc = float((y_true == y_pred).mean()) if len(y_true) > 0 else 0.0
     return macro, acc, per_class
+
+
+def oversample_multitask_tails(
+    train_df: pd.DataFrame,
+    aspect_cols: List[str],
+    target_count: int = 80,
+    max_repeat: int = 5,
+    seed: int = 42,
+) -> pd.DataFrame:
+    """Oversamples training reviews containing sparse polarity tails (neg/pos) across aspects."""
+    if target_count <= 0 or len(train_df) == 0:
+        return train_df
+
+    focus_labels = {"neg", "pos"}
+    label_counts: Dict[Tuple[str, str], int] = {}
+    for asp in aspect_cols:
+        vc = train_df[asp].astype(str).value_counts().to_dict()
+        for lbl, cnt in vc.items():
+            if lbl in focus_labels and 0 < int(cnt) < target_count:
+                label_counts[(asp, lbl)] = int(cnt)
+
+    if not label_counts:
+        return train_df
+
+    repeat_factors = np.ones(len(train_df), dtype=np.int64)
+    for row_idx, (_, row) in enumerate(train_df.iterrows()):
+        max_need = 1
+        for asp in aspect_cols:
+            lbl = str(row[asp])
+            cnt = label_counts.get((asp, lbl))
+            if cnt is not None:
+                need = min(max_repeat, math.ceil(target_count / float(cnt)))
+                if need > max_need:
+                    max_need = need
+        repeat_factors[row_idx] = max_need
+
+    expanded_indices = np.repeat(np.arange(len(train_df)), repeat_factors)
+    rng = np.random.default_rng(seed)
+    rng.shuffle(expanded_indices)
+    out_df = train_df.iloc[expanded_indices].reset_index(drop=True)
+    print(
+        f"  [HOASA-TAIL-OVERSAMPLE] {len(train_df)} -> {len(out_df)} train rows "
+        f"(target_count={target_count}, max_repeat={max_repeat}, "
+        f"sparse_tails={len(label_counts)})"
+    )
+    return out_df
 
 
 def compute_multitask_metrics(
@@ -203,9 +253,11 @@ if TORCH_AVAILABLE:
             model_name: str = "indobenchmark/indobert-base-p1",
             max_len: int = 128,
             batch_size: int = 16,
-            lr: float = 3e-5,
-            epochs: int = 20,
+            lr: float = 4e-5,
+            epochs: int = 25,
             weight_decay: float = 0.01,
+            tail_target_count: int = 80,
+            max_tail_repeat: int = 5,
             seed: int = 42,
             device: Optional[str] = None,
         ):
@@ -215,6 +267,8 @@ if TORCH_AVAILABLE:
             self.lr = lr
             self.epochs = epochs
             self.weight_decay = weight_decay
+            self.tail_target_count = tail_target_count
+            self.max_tail_repeat = max_tail_repeat
             self.seed = seed
             self.device_ids: Optional[List[int]] = None
             if device is None or device == "auto":
@@ -370,8 +424,26 @@ if TORCH_AVAILABLE:
             aspect_cols = dataset.aspect_cols
             tokenizer = AutoTokenizer.from_pretrained(self.model_name)
 
+            train_df = dataset.train
+            effective_aic = aic_per_aspect
+            if self.tail_target_count > 0:
+                train_df = oversample_multitask_tails(
+                    dataset.train,
+                    aspect_cols,
+                    target_count=self.tail_target_count,
+                    max_repeat=self.max_tail_repeat,
+                    seed=self.seed,
+                )
+                effective_aic = AutoImbalanceCalibrator.calibrate_multitask(
+                    train_df,
+                    aspect_cols,
+                    dataset.label_list,
+                    val_df=dataset.val,
+                    test_df=dataset.test,
+                )
+
             tr_ds = _HoASAMultiTaskDataset(
-                dataset.train["text"].tolist(), self._extract_labels(dataset.train, aspect_cols), tokenizer, self.max_len
+                train_df["text"].tolist(), self._extract_labels(train_df, aspect_cols), tokenizer, self.max_len
             )
             va_ds = _HoASAMultiTaskDataset(
                 dataset.val["text"].tolist(), self._extract_labels(dataset.val, aspect_cols), tokenizer, self.max_len
@@ -383,19 +455,19 @@ if TORCH_AVAILABLE:
             va_loader = DataLoader(va_ds, batch_size=self.batch_size, shuffle=False)
             te_loader = DataLoader(te_ds, batch_size=self.batch_size, shuffle=False)
 
-            aic_model, y_val, lg_aic_val = self._fit_single_run(tr_loader, va_loader, aic_per_aspect, aspect_cols, use_aic=True)
-            erm_model, _, lg_erm_val = self._fit_single_run(tr_loader, va_loader, aic_per_aspect, aspect_cols, use_aic=False)
+            aic_model, y_val, lg_aic_val = self._fit_single_run(tr_loader, va_loader, effective_aic, aspect_cols, use_aic=True)
+            erm_model, _, lg_erm_val = self._fit_single_run(tr_loader, va_loader, effective_aic, aspect_cols, use_aic=False)
 
-            eval_taus = self._tune_eval_taus(lg_aic_val, y_val, aic_per_aspect, aspect_cols)
-            p_aic_val = self._logits_to_probs(lg_aic_val, aic_per_aspect, aspect_cols, eval_taus)
-            p_erm_val = self._logits_to_probs(lg_erm_val, aic_per_aspect, aspect_cols, None)
+            eval_taus = self._tune_eval_taus(lg_aic_val, y_val, effective_aic, aspect_cols)
+            p_aic_val = self._logits_to_probs(lg_aic_val, effective_aic, aspect_cols, eval_taus)
+            p_erm_val = self._logits_to_probs(lg_erm_val, effective_aic, aspect_cols, None)
 
-            valid_masks = MultiTaskHoASALoss(aic_per_aspect, aspect_cols, use_aic=True).valid_masks.to(self.device)
+            valid_masks = MultiTaskHoASALoss(effective_aic, aspect_cols, use_aic=True).valid_masks.to(self.device)
             y_test, lg_aic_test = self._predict_logits(aic_model, te_loader, aspect_cols, valid_masks)
             _, lg_erm_test = self._predict_logits(erm_model, te_loader, aspect_cols, valid_masks)
 
-            p_aic_test = self._logits_to_probs(lg_aic_test, aic_per_aspect, aspect_cols, eval_taus)
-            p_erm_test = self._logits_to_probs(lg_erm_test, aic_per_aspect, aspect_cols, None)
+            p_aic_test = self._logits_to_probs(lg_aic_test, effective_aic, aspect_cols, eval_taus)
+            p_erm_test = self._logits_to_probs(lg_erm_test, effective_aic, aspect_cols, None)
 
             weights = AnchorPreservingCalibrator.tune_weights_on_val(p_aic_val, p_erm_val, y_val, aspect_cols)
             p_fused_test = AnchorPreservingCalibrator.blend(p_aic_test, p_erm_test, weights)
@@ -406,4 +478,10 @@ if TORCH_AVAILABLE:
                 "aic_anchor_fused": compute_multitask_metrics(y_test, p_fused_test, aspect_cols),
                 "eval_taus": eval_taus,
                 "anchor_weights": weights,
+                "tail_oversample": {
+                    "target_count": self.tail_target_count,
+                    "max_repeat": self.max_tail_repeat,
+                    "orig_train_rows": len(dataset.train),
+                    "oversampled_train_rows": len(train_df),
+                },
             }
