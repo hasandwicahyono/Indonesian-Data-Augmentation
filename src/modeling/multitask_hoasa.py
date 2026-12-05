@@ -132,7 +132,7 @@ class AnchorPreservingCalibrator:
         grid: Optional[List[float]] = None,
     ) -> Dict[str, float]:
         """Selects validation-optimal anchor weight w_a in P = (1 - w_a) * P_aic + w_a * P_erm."""
-        candidates = grid if grid is not None else [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+        candidates = grid if grid is not None else [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0]
         best_weights: Dict[str, float] = {}
         for asp in aspect_cols:
             yt = y_val_dict[asp]
