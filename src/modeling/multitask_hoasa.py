@@ -202,9 +202,9 @@ if TORCH_AVAILABLE:
             self,
             model_name: str = "indobenchmark/indobert-base-p1",
             max_len: int = 128,
-            batch_size: int = 32,
-            lr: float = 2e-5,
-            epochs: int = 8,
+            batch_size: int = 16,
+            lr: float = 3e-5,
+            epochs: int = 20,
             weight_decay: float = 0.01,
             seed: int = 42,
             device: Optional[str] = None,
@@ -243,8 +243,50 @@ if TORCH_AVAILABLE:
                 mat[:, j] = [LABEL_TO_ID[str(v)] for v in df[asp]]
             return mat
 
+        @staticmethod
+        def _logits_to_probs(
+            logits_dict: Dict[str, np.ndarray],
+            aic_per_aspect: Dict[str, Dict[str, Any]],
+            aspect_cols: List[str],
+            eval_taus: Optional[Dict[str, float]] = None,
+        ) -> Dict[str, np.ndarray]:
+            probs_dict: Dict[str, np.ndarray] = {}
+            for asp in aspect_cols:
+                lg = logits_dict[asp].copy()
+                if eval_taus and eval_taus.get(asp, 0.0) > 0.0:
+                    priors = np.asarray(aic_per_aspect[asp]["priors"], dtype=np.float64)
+                    lg = lg + eval_taus[asp] * np.log(np.clip(priors, 1e-8, 1.0))[None, :]
+                lg -= lg.max(axis=1, keepdims=True)
+                exp_l = np.exp(lg)
+                probs_dict[asp] = exp_l / exp_l.sum(axis=1, keepdims=True)
+            return probs_dict
+
+        @staticmethod
+        def _tune_eval_taus(
+            logits_val: Dict[str, np.ndarray],
+            y_val: Dict[str, np.ndarray],
+            aic_per_aspect: Dict[str, Dict[str, Any]],
+            aspect_cols: List[str],
+        ) -> Dict[str, float]:
+            best_taus: Dict[str, float] = {}
+            for asp in aspect_cols:
+                tau_a = float(aic_per_aspect[asp]["logit_adj_tau"])
+                priors = np.asarray(aic_per_aspect[asp]["priors"], dtype=np.float64)
+                log_p = np.log(np.clip(priors, 1e-8, 1.0))[None, :]
+                yt = y_val[asp]
+                present = sorted(list(set(yt.tolist())))
+                best_f1, best_tau = -1.0, 0.0
+                for kappa in [0.0, 0.25, 0.5, 0.75, 0.9, 1.0]:
+                    t = kappa * tau_a
+                    yp = (logits_val[asp] + t * log_p).argmax(axis=1)
+                    f1, _, _ = _macro_f1_single(yt, yp, valid_classes=present)
+                    if f1 > best_f1 + 1e-9:
+                        best_f1, best_tau = f1, float(t)
+                best_taus[asp] = best_tau
+            return best_taus
+
         @torch.no_grad()
-        def _predict(
+        def _predict_logits(
             self,
             model: MultiTaskHoASAIndoBERT,
             loader: DataLoader,
@@ -252,7 +294,7 @@ if TORCH_AVAILABLE:
             valid_masks: torch.Tensor,
         ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
             model.eval()
-            all_probs = {a: [] for a in aspect_cols}
+            all_logits = {a: [] for a in aspect_cols}
             all_trues = {a: [] for a in aspect_cols}
             for batch in loader:
                 input_ids = batch["input_ids"].to(self.device)
@@ -261,12 +303,11 @@ if TORCH_AVAILABLE:
                 labels = batch["labels"].numpy()
                 for idx, asp in enumerate(aspect_cols):
                     masked = logits_list[idx].masked_fill(~valid_masks[idx].unsqueeze(0), -1e9)
-                    probs = F.softmax(masked, dim=-1).cpu().numpy()
-                    all_probs[asp].append(probs)
+                    all_logits[asp].append(masked.cpu().numpy())
                     all_trues[asp].append(labels[:, idx])
             return (
                 {a: np.concatenate(all_trues[a], axis=0) for a in aspect_cols},
-                {a: np.concatenate(all_probs[a], axis=0) for a in aspect_cols},
+                {a: np.concatenate(all_logits[a], axis=0) for a in aspect_cols},
             )
 
         def _fit_single_run(
@@ -295,6 +336,9 @@ if TORCH_AVAILABLE:
                 optimizer, num_warmup_steps=int(0.1 * total_steps), num_training_steps=total_steps
             )
 
+            default_eval_taus = (
+                {a: 0.75 * float(aic_per_aspect[a]["logit_adj_tau"]) for a in aspect_cols} if use_aic else None
+            )
             best_val_f1 = -1.0
             best_state = None
             for _ in range(self.epochs):
@@ -308,7 +352,8 @@ if TORCH_AVAILABLE:
                     optimizer.step()
                     scheduler.step()
 
-                y_val, p_val = self._predict(model, val_loader, aspect_cols, criterion.valid_masks)
+                y_val, lg_val = self._predict_logits(model, val_loader, aspect_cols, criterion.valid_masks)
+                p_val = self._logits_to_probs(lg_val, aic_per_aspect, aspect_cols, default_eval_taus)
                 val_metrics = compute_multitask_metrics(y_val, p_val, aspect_cols)
                 if val_metrics["joint_10aspect_macro_f1"] > best_val_f1:
                     best_val_f1 = val_metrics["joint_10aspect_macro_f1"]
@@ -318,8 +363,8 @@ if TORCH_AVAILABLE:
             if best_state is not None:
                 raw_mod = model.module if isinstance(model, nn.DataParallel) else model
                 raw_mod.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
-            y_val, p_val = self._predict(model, val_loader, aspect_cols, criterion.valid_masks)
-            return model, y_val, p_val
+            y_val, lg_val = self._predict_logits(model, val_loader, aspect_cols, criterion.valid_masks)
+            return model, y_val, lg_val
 
         def run(self, dataset, aic_per_aspect: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
             aspect_cols = dataset.aspect_cols
@@ -338,12 +383,19 @@ if TORCH_AVAILABLE:
             va_loader = DataLoader(va_ds, batch_size=self.batch_size, shuffle=False)
             te_loader = DataLoader(te_ds, batch_size=self.batch_size, shuffle=False)
 
-            aic_model, y_val, p_aic_val = self._fit_single_run(tr_loader, va_loader, aic_per_aspect, aspect_cols, use_aic=True)
-            erm_model, _, p_erm_val = self._fit_single_run(tr_loader, va_loader, aic_per_aspect, aspect_cols, use_aic=False)
+            aic_model, y_val, lg_aic_val = self._fit_single_run(tr_loader, va_loader, aic_per_aspect, aspect_cols, use_aic=True)
+            erm_model, _, lg_erm_val = self._fit_single_run(tr_loader, va_loader, aic_per_aspect, aspect_cols, use_aic=False)
+
+            eval_taus = self._tune_eval_taus(lg_aic_val, y_val, aic_per_aspect, aspect_cols)
+            p_aic_val = self._logits_to_probs(lg_aic_val, aic_per_aspect, aspect_cols, eval_taus)
+            p_erm_val = self._logits_to_probs(lg_erm_val, aic_per_aspect, aspect_cols, None)
 
             valid_masks = MultiTaskHoASALoss(aic_per_aspect, aspect_cols, use_aic=True).valid_masks.to(self.device)
-            y_test, p_aic_test = self._predict(aic_model, te_loader, aspect_cols, valid_masks)
-            _, p_erm_test = self._predict(erm_model, te_loader, aspect_cols, valid_masks)
+            y_test, lg_aic_test = self._predict_logits(aic_model, te_loader, aspect_cols, valid_masks)
+            _, lg_erm_test = self._predict_logits(erm_model, te_loader, aspect_cols, valid_masks)
+
+            p_aic_test = self._logits_to_probs(lg_aic_test, aic_per_aspect, aspect_cols, eval_taus)
+            p_erm_test = self._logits_to_probs(lg_erm_test, aic_per_aspect, aspect_cols, None)
 
             weights = AnchorPreservingCalibrator.tune_weights_on_val(p_aic_val, p_erm_val, y_val, aspect_cols)
             p_fused_test = AnchorPreservingCalibrator.blend(p_aic_test, p_erm_test, weights)
@@ -352,5 +404,6 @@ if TORCH_AVAILABLE:
                 "erm_anchor": compute_multitask_metrics(y_test, p_erm_test, aspect_cols),
                 "aic_multitask": compute_multitask_metrics(y_test, p_aic_test, aspect_cols),
                 "aic_anchor_fused": compute_multitask_metrics(y_test, p_fused_test, aspect_cols),
+                "eval_taus": eval_taus,
                 "anchor_weights": weights,
             }

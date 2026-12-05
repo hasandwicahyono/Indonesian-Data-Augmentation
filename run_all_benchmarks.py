@@ -1705,8 +1705,8 @@ if __name__ == "__main__":
             ds_mt.train, ds_mt.aspect_cols, ds_mt.label_list, val_df=ds_mt.val, test_df=ds_mt.test
         )
         trainer = MultiTaskHoASATrainer(
-            epochs=args.epochs or 8,
-            batch_size=args.batch_size or 32,
+            epochs=args.epochs or 20,
+            batch_size=args.batch_size or 16,
             seed=args.seed,
             device=args.device,
         )
