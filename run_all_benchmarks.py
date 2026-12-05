@@ -1425,6 +1425,12 @@ if __name__ == "__main__":
         help="Compute device (e.g. 'cuda:0', 'mps', 'cpu', 'auto'). If omitted, automatically detects and leverages all available GPUs via torch.nn.DataParallel (training) and device_map='auto' (generation).",
     )
     parser.add_argument(
+        "--gpu_memory_fraction",
+        type=float,
+        default=None,
+        help="Cap PyTorch VRAM usage per GPU in (0.0, 1.0], e.g. 0.5 for 50%% VRAM per GPU",
+    )
+    parser.add_argument(
         "--epochs",
         type=int,
         default=None,
@@ -1671,6 +1677,14 @@ if __name__ == "__main__":
         print(f"COMMAND: {' '.join(sys.argv)}")
         print(f"OUTPUT LOG FILE: {os.path.abspath(active_log_file)}")
         print("=" * 80 + "\n")
+
+    if args.gpu_memory_fraction is not None:
+        if not (0.0 < args.gpu_memory_fraction <= 1.0):
+            raise ValueError(f"--gpu_memory_fraction must be in (0.0, 1.0], got {args.gpu_memory_fraction}")
+        if torch.cuda.is_available():
+            for dev_i in range(torch.cuda.device_count()):
+                torch.cuda.set_per_process_memory_fraction(args.gpu_memory_fraction, device=dev_i)
+            print(f"  [GPU-CAP] Set per-process VRAM fraction to {args.gpu_memory_fraction:.2f} across {torch.cuda.device_count()} GPU(s)")
 
     if args.list_models:
         print("\nCandidate Generative Models Comparison (First-Gen 2020–2021 vs. Contemporary 2024):")
