@@ -216,15 +216,25 @@ if TORCH_AVAILABLE:
             self.epochs = epochs
             self.weight_decay = weight_decay
             self.seed = seed
+            self.device_ids: Optional[List[int]] = None
             if device is None or device == "auto":
                 if torch.cuda.is_available():
-                    self.device = torch.device("cuda")
+                    self.device = torch.device("cuda:0")
+                    n_gpus = torch.cuda.device_count()
+                    if n_gpus > 1:
+                        self.device_ids = list(range(n_gpus))
                 elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
                     self.device = torch.device("mps")
                 else:
                     self.device = torch.device("cpu")
+            elif isinstance(device, str) and "," in device:
+                ids = [int(x.replace("cuda:", "").strip()) for x in device.split(",") if x.strip()]
+                self.device = torch.device(f"cuda:{ids[0]}")
+                if len(ids) > 1:
+                    self.device_ids = ids
             else:
                 self.device = torch.device(device)
+            self.num_gpus = len(self.device_ids) if self.device_ids else (1 if self.device.type == "cuda" else 0)
 
         @staticmethod
         def _extract_labels(df, aspect_cols: List[str]) -> np.ndarray:
@@ -268,11 +278,16 @@ if TORCH_AVAILABLE:
             use_aic: bool,
         ) -> Tuple[MultiTaskHoASAIndoBERT, Dict[str, np.ndarray], Dict[str, np.ndarray]]:
             torch.manual_seed(self.seed)
-            model = MultiTaskHoASAIndoBERT(
+            base_model = MultiTaskHoASAIndoBERT(
                 model_name=self.model_name,
                 num_aspects=len(aspect_cols),
                 num_classes=len(ASPECT_LABELS),
             ).to(self.device)
+            if self.device_ids and len(self.device_ids) > 1:
+                print(f"  [MULTI-GPU] Wrapping MultiTaskHoASAIndoBERT across {len(self.device_ids)} GPUs: {self.device_ids}")
+                model: nn.Module = nn.DataParallel(base_model, device_ids=self.device_ids)
+            else:
+                model = base_model
             criterion = MultiTaskHoASALoss(aic_per_aspect, aspect_cols, use_aic=use_aic).to(self.device)
             optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=self.weight_decay)
             total_steps = max(1, len(train_loader) * self.epochs)
@@ -297,10 +312,12 @@ if TORCH_AVAILABLE:
                 val_metrics = compute_multitask_metrics(y_val, p_val, aspect_cols)
                 if val_metrics["joint_10aspect_macro_f1"] > best_val_f1:
                     best_val_f1 = val_metrics["joint_10aspect_macro_f1"]
-                    best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+                    raw_mod = model.module if isinstance(model, nn.DataParallel) else model
+                    best_state = {k: v.cpu().clone() for k, v in raw_mod.state_dict().items()}
 
             if best_state is not None:
-                model.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
+                raw_mod = model.module if isinstance(model, nn.DataParallel) else model
+                raw_mod.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
             y_val, p_val = self._predict(model, val_loader, aspect_cols, criterion.valid_masks)
             return model, y_val, p_val
 

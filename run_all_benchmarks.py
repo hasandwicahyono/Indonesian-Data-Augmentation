@@ -1679,6 +1679,12 @@ if __name__ == "__main__":
 
     if args.hoasa_multitask:
         from src.modeling.multitask_hoasa import MultiTaskHoASATrainer
+        from src.utils.hardware import deep_cuda_purge, clean_stale_gpu_processes
+        if args.clean_gpu:
+            clean_stale_gpu_processes(auto_kill=True)
+        deep_cuda_purge()
+        if torch.cuda.is_available():
+            print(f"  [HOASA-MULTITASK] Detected {torch.cuda.device_count()} CUDA GPU(s)")
         manager = IndonesianDatasetsManager()
         ds_mt = manager.load_hoasa_multitask()
         aic_mt = AutoImbalanceCalibrator.calibrate_multitask(
@@ -1687,6 +1693,7 @@ if __name__ == "__main__":
         trainer = MultiTaskHoASATrainer(
             epochs=args.epochs or 8,
             batch_size=args.batch_size or 32,
+            seed=args.seed,
             device=args.device,
         )
         mt_res = trainer.run(ds_mt, aic_mt)
