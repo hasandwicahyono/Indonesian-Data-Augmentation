@@ -1148,7 +1148,3 @@ def main():
     print("\n" + "=" * 85)
     print("ALL IEEE TPAMI BENCHMARK EXPERIMENTS AND FIGURES SUCCESSFULLY GENERATED!")
     print("=" * 85)
-
-
-if __name__ == "__main__":
-    main()

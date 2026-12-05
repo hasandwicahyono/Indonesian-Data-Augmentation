@@ -1636,6 +1636,12 @@ if __name__ == "__main__":
         help="Disable automatic console logging to text file",
     )
     parser.add_argument(
+        "--hoasa_multitask",
+        action="store_true",
+        default=False,
+        help="Run Joint 10-Aspect Multi-Task IndoBERT + Per-Aspect AIC + Anchor-Preserving Calibration on HoASA",
+    )
+    parser.add_argument(
         "--no_pbar",
         action="store_true",
         default=False,
@@ -1669,6 +1675,28 @@ if __name__ == "__main__":
     if args.list_models:
         print("\nCandidate Generative Models Comparison (First-Gen 2020–2021 vs. Contemporary 2024):")
         IndonesianAugmenter.display_model_comparisons()
+        sys.exit(0)
+
+    if args.hoasa_multitask:
+        from src.modeling.multitask_hoasa import MultiTaskHoASATrainer
+        manager = IndonesianDatasetsManager()
+        ds_mt = manager.load_hoasa_multitask()
+        aic_mt = AutoImbalanceCalibrator.calibrate_multitask(
+            ds_mt.train, ds_mt.aspect_cols, ds_mt.label_list, val_df=ds_mt.val, test_df=ds_mt.test
+        )
+        trainer = MultiTaskHoASATrainer(
+            epochs=args.epochs or 8,
+            batch_size=args.batch_size or 32,
+            device=args.device,
+        )
+        mt_res = trainer.run(ds_mt, aic_mt)
+        os.makedirs(args.results_dir, exist_ok=True)
+        out_json = os.path.join(args.results_dir, "HoASA_multitask_results.json")
+        with open(out_json, "w") as f:
+            json.dump(mt_res, f, indent=2)
+        print(f"\n[HOASA-MULTITASK] Joint 10-Aspect Macro-F1 (AIC+Anchor): {mt_res['aic_anchor_fused']['joint_10aspect_macro_f1']:.4f}")
+        print(f"[HOASA-MULTITASK] Isolated 'general' Macro-F1 (AIC+Anchor): {mt_res['aic_anchor_fused']['general_macro_f1']:.4f}")
+        print(f"[HOASA-MULTITASK] Saved full results to {out_json}")
         sys.exit(0)
 
     indonesian_datasets = ["SmSA", "HoASA", "EmoT", "NusaX-Indonesian"]

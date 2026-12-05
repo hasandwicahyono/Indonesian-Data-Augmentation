@@ -121,3 +121,34 @@ class AutoImbalanceCalibrator:
 
         return calibrated
 
+    @staticmethod
+    def calibrate_multitask(
+        train_df: pd.DataFrame,
+        aspect_cols: List[str],
+        label_list: List[str],
+        val_df: Optional[pd.DataFrame] = None,
+        test_df: Optional[pd.DataFrame] = None,
+        batch_size: int = 64,
+        verbose: bool = True,
+    ) -> Dict[str, Dict[str, Any]]:
+        """Computes per-aspect AIC parameters (tau, priors, label smoothing, valid class mask)."""
+        per_aspect: Dict[str, Dict[str, Any]] = {}
+        total = max(1, len(train_df))
+        for asp in aspect_cols:
+            df_a = pd.DataFrame({"text": train_df["text"], "label": train_df[asp]})
+            val_a = pd.DataFrame({"text": val_df["text"], "label": val_df[asp]}) if val_df is not None else None
+            test_a = pd.DataFrame({"text": test_df["text"], "label": test_df[asp]}) if test_df is not None else None
+            present_labels = [lbl for lbl in label_list if int(sum(df_a["label"] == lbl)) > 0]
+            cfg = AutoImbalanceCalibrator.calibrate(
+                df_a, present_labels, val_df=val_a, test_df=test_a, batch_size=batch_size, verbose=False
+            )
+            counts = np.array([int(sum(df_a["label"] == lbl)) for lbl in label_list], dtype=np.float64)
+            priors = np.clip(counts / total, 1e-8, 1.0)
+            valid_mask = [counts[i] > 0 for i in range(len(label_list))]
+            cfg["priors"] = priors.tolist()
+            cfg["valid_mask"] = valid_mask
+            per_aspect[asp] = cfg
+            if verbose:
+                print(f"  [AIC-MultiTask:{asp:12s}] IR={cfg['imbalance_ratio']:6.2f}x | tau={cfg['logit_adj_tau']:.2f} | ls={cfg['label_smoothing']:.3f}")
+        return per_aspect
+

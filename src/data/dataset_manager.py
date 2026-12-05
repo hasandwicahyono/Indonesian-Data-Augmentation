@@ -110,6 +110,28 @@ class IndonesianDatasetsManager:
         labels = sorted(list(train_df["label"].unique()))
         return CustomDataset("HoASA", train_df, test_df, labels, val=val_df)
 
+    def load_hoasa_multitask(self) -> CustomDataset:
+        """HoASA (Airy Rooms Hotel Reviews): Joint 10-aspect multi-task formulation."""
+        hoasa_aspects = [
+            "ac", "air_panas", "bau", "general", "kebersihan",
+            "linen", "service", "sunrise_meal", "tv", "wifi",
+        ]
+        aspect_labels = ["neg", "neut", "pos", "neg_pos"]
+        hoasa_dir = os.path.join(self.data_dir, "hoasa_absa-airy")
+        train_raw = pd.read_csv(os.path.join(hoasa_dir, "train_preprocess.csv"))
+        val_raw = pd.read_csv(os.path.join(hoasa_dir, "valid_preprocess.csv"))
+        test_raw = pd.read_csv(os.path.join(hoasa_dir, "test_preprocess.csv"))
+
+        def _fmt(df: pd.DataFrame) -> pd.DataFrame:
+            out = pd.DataFrame({"text": df["review"], "label": df["general"]})
+            for asp in hoasa_aspects:
+                out[asp] = df[asp]
+            return out
+
+        ds = CustomDataset("HoASA-MultiAspect", _fmt(train_raw), _fmt(test_raw), aspect_labels, val=_fmt(val_raw))
+        ds.aspect_cols = hoasa_aspects
+        return ds
+
     def load_movie_opini(
         self, val_size: float = 0.15, test_size: float = 0.15, random_state: int = 42
     ) -> CustomDataset:

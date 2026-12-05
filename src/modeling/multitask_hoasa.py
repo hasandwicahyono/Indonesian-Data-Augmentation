@@ -1,0 +1,339 @@
+"""
+Joint 10-Aspect Multi-Task IndoBERT with Per-Aspect AIC and Anchor-Preserving Calibration.
+
+Combines:
+1. Shared-encoder 10-head multi-task IndoBERT across all HoASA hotel aspects
+   (ac, air_panas, bau, general, kebersihan, linen, service, sunrise_meal, tv, wifi).
+2. Per-aspect Automated Imbalance Calibration (AIC) with aspect-specific logit shifts,
+   log-priors, valid-class masking, and adaptive label smoothing.
+3. Anchor-Preserving Probability Fusion blending the AIC-calibrated multi-task model
+   with a standard ERM multi-task anchor model using validation-tuned weights.
+"""
+
+from typing import Any, Dict, List, Optional, Tuple
+import numpy as np
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+    from torch.utils.data import DataLoader, Dataset
+    from transformers import AutoModel, AutoTokenizer, get_linear_schedule_with_warmup
+    TORCH_AVAILABLE = True
+except ImportError:
+    TORCH_AVAILABLE = False
+
+
+ASPECT_LABELS: List[str] = ["neg", "neut", "pos", "neg_pos"]
+LABEL_TO_ID: Dict[str, int] = {lbl: idx for idx, lbl in enumerate(ASPECT_LABELS)}
+
+
+def _macro_f1_single(y_true: np.ndarray, y_pred: np.ndarray, valid_classes: Optional[List[int]] = None) -> Tuple[float, float, Dict[int, float]]:
+    """Computes unweighted Macro-F1, Accuracy, and per-class F1 over valid classes."""
+    classes = valid_classes if valid_classes is not None else sorted(list(set(y_true.tolist())))
+    per_class: Dict[int, float] = {}
+    for c in classes:
+        tp = int(((y_true == c) & (y_pred == c)).sum())
+        fp = int(((y_true != c) & (y_pred == c)).sum())
+        fn = int(((y_true == c) & (y_pred != c)).sum())
+        denom = 2 * tp + fp + fn
+        per_class[c] = (2.0 * tp / denom) if denom > 0 else 0.0
+    macro = float(np.mean(list(per_class.values()))) if per_class else 0.0
+    acc = float((y_true == y_pred).mean()) if len(y_true) > 0 else 0.0
+    return macro, acc, per_class
+
+
+def compute_multitask_metrics(
+    y_true_dict: Dict[str, np.ndarray],
+    probs_dict: Dict[str, np.ndarray],
+    aspect_cols: List[str],
+) -> Dict[str, Any]:
+    """Computes Wilie et al. 10-aspect mean Macro-F1 alongside per-aspect and general breakdowns."""
+    per_aspect: Dict[str, Dict[str, Any]] = {}
+    f1_list: List[float] = []
+    acc_list: List[float] = []
+    for asp in aspect_cols:
+        yt = y_true_dict[asp]
+        yp = probs_dict[asp].argmax(axis=1)
+        present = sorted(list(set(yt.tolist())))
+        macro, acc, pc = _macro_f1_single(yt, yp, valid_classes=present)
+        per_aspect[asp] = {"macro_f1": macro, "accuracy": acc, "per_class_f1": pc}
+        f1_list.append(macro)
+        acc_list.append(acc)
+
+    return {
+        "joint_10aspect_macro_f1": float(np.mean(f1_list)),
+        "joint_10aspect_accuracy": float(np.mean(acc_list)),
+        "general_macro_f1": per_aspect["general"]["macro_f1"] if "general" in per_aspect else None,
+        "general_per_class_f1": per_aspect["general"]["per_class_f1"] if "general" in per_aspect else None,
+        "per_aspect": per_aspect,
+    }
+
+
+class AnchorPreservingCalibrator:
+    """Method 1: Per-aspect anchor-preserving fusion between AIC and ERM probabilities."""
+
+    @staticmethod
+    def tune_weights_on_val(
+        probs_aic_val: Dict[str, np.ndarray],
+        probs_erm_val: Dict[str, np.ndarray],
+        y_val_dict: Dict[str, np.ndarray],
+        aspect_cols: List[str],
+        grid: Optional[List[float]] = None,
+    ) -> Dict[str, float]:
+        """Selects validation-optimal anchor weight w_a in P = (1 - w_a) * P_aic + w_a * P_erm."""
+        candidates = grid if grid is not None else [0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
+        best_weights: Dict[str, float] = {}
+        for asp in aspect_cols:
+            yt = y_val_dict[asp]
+            present = sorted(list(set(yt.tolist())))
+            best_w = 0.0
+            best_f1 = -1.0
+            for w in candidates:
+                blended = (1.0 - w) * probs_aic_val[asp] + w * probs_erm_val[asp]
+                f1, _, _ = _macro_f1_single(yt, blended.argmax(axis=1), valid_classes=present)
+                if f1 > best_f1 + 1e-9:
+                    best_f1 = f1
+                    best_w = float(w)
+            best_weights[asp] = best_w
+        return best_weights
+
+    @staticmethod
+    def blend(
+        probs_aic: Dict[str, np.ndarray],
+        probs_erm: Dict[str, np.ndarray],
+        weights: Dict[str, float],
+    ) -> Dict[str, np.ndarray]:
+        """Applies per-aspect anchor-preserving probability fusion."""
+        out: Dict[str, np.ndarray] = {}
+        for asp, p_aic in probs_aic.items():
+            w = weights.get(asp, 0.0)
+            out[asp] = (1.0 - w) * p_aic + w * probs_erm[asp]
+        return out
+
+
+if TORCH_AVAILABLE:
+    class _HoASAMultiTaskDataset(Dataset):
+        def __init__(self, texts: List[str], labels_mat: np.ndarray, tokenizer, max_len: int = 128):
+            self.encodings = tokenizer(
+                texts,
+                truncation=True,
+                padding="max_length",
+                max_length=max_len,
+                return_tensors="pt",
+            )
+            self.labels = torch.tensor(labels_mat, dtype=torch.long)
+
+        def __len__(self) -> int:
+            return self.labels.size(0)
+
+        def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
+            return {
+                "input_ids": self.encodings["input_ids"][idx],
+                "attention_mask": self.encodings["attention_mask"][idx],
+                "labels": self.labels[idx],
+            }
+
+    class MultiTaskHoASAIndoBERT(nn.Module):
+        """Shared IndoBERT encoder with 10 aspect-specific classification heads."""
+
+        def __init__(
+            self,
+            model_name: str = "indobenchmark/indobert-base-p1",
+            num_aspects: int = 10,
+            num_classes: int = 4,
+            dropout: float = 0.1,
+        ):
+            super().__init__()
+            self.encoder = AutoModel.from_pretrained(model_name)
+            hidden_size = self.encoder.config.hidden_size
+            self.dropout = nn.Dropout(dropout)
+            self.heads = nn.ModuleList([nn.Linear(hidden_size, num_classes) for _ in range(num_aspects)])
+
+        def forward(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> List[torch.Tensor]:
+            outputs = self.encoder(input_ids=input_ids, attention_mask=attention_mask)
+            cls_repr = self.dropout(outputs.last_hidden_state[:, 0])
+            return [head(cls_repr) for head in self.heads]
+
+    class MultiTaskHoASALoss(nn.Module):
+        """Per-aspect Logit-Adjusted Cross-Entropy loss with valid-class masking."""
+
+        def __init__(
+            self,
+            aic_per_aspect: Dict[str, Dict[str, Any]],
+            aspect_cols: List[str],
+            use_aic: bool = True,
+        ):
+            super().__init__()
+            self.aspect_cols = aspect_cols
+            self.use_aic = use_aic
+            self.taus = [float(aic_per_aspect[a]["logit_adj_tau"]) if use_aic else 0.0 for a in aspect_cols]
+            self.label_smoothings = [float(aic_per_aspect[a]["label_smoothing"]) if use_aic else 0.0 for a in aspect_cols]
+
+            log_priors = []
+            valid_masks = []
+            for a in aspect_cols:
+                priors = np.asarray(aic_per_aspect[a]["priors"], dtype=np.float32)
+                log_priors.append(np.log(np.clip(priors, 1e-8, 1.0)))
+                valid_masks.append(np.asarray(aic_per_aspect[a]["valid_mask"], dtype=bool))
+
+            self.register_buffer("log_priors", torch.tensor(np.stack(log_priors), dtype=torch.float32))
+            self.register_buffer("valid_masks", torch.tensor(np.stack(valid_masks), dtype=torch.bool))
+
+        def forward(self, logits_list: List[torch.Tensor], targets: torch.Tensor) -> torch.Tensor:
+            total_loss = logits_list[0].new_tensor(0.0)
+            for idx, logits in enumerate(logits_list):
+                mask = self.valid_masks[idx]
+                masked_logits = logits.masked_fill(~mask.unsqueeze(0), -1e9)
+                if self.use_aic and self.taus[idx] > 0.0:
+                    masked_logits = masked_logits + self.taus[idx] * self.log_priors[idx].unsqueeze(0)
+                loss_a = F.cross_entropy(
+                    masked_logits,
+                    targets[:, idx],
+                    label_smoothing=self.label_smoothings[idx],
+                )
+                total_loss = total_loss + loss_a
+            return total_loss / float(len(logits_list))
+
+    class MultiTaskHoASATrainer:
+        """Trains Joint 10-Aspect IndoBERT + Per-Aspect AIC + Anchor-Preserving Calibration."""
+
+        def __init__(
+            self,
+            model_name: str = "indobenchmark/indobert-base-p1",
+            max_len: int = 128,
+            batch_size: int = 32,
+            lr: float = 2e-5,
+            epochs: int = 8,
+            weight_decay: float = 0.01,
+            seed: int = 42,
+            device: Optional[str] = None,
+        ):
+            self.model_name = model_name
+            self.max_len = max_len
+            self.batch_size = batch_size
+            self.lr = lr
+            self.epochs = epochs
+            self.weight_decay = weight_decay
+            self.seed = seed
+            if device is None or device == "auto":
+                if torch.cuda.is_available():
+                    self.device = torch.device("cuda")
+                elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+                    self.device = torch.device("mps")
+                else:
+                    self.device = torch.device("cpu")
+            else:
+                self.device = torch.device(device)
+
+        @staticmethod
+        def _extract_labels(df, aspect_cols: List[str]) -> np.ndarray:
+            mat = np.zeros((len(df), len(aspect_cols)), dtype=np.int64)
+            for j, asp in enumerate(aspect_cols):
+                mat[:, j] = [LABEL_TO_ID[str(v)] for v in df[asp]]
+            return mat
+
+        @torch.no_grad()
+        def _predict(
+            self,
+            model: MultiTaskHoASAIndoBERT,
+            loader: DataLoader,
+            aspect_cols: List[str],
+            valid_masks: torch.Tensor,
+        ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+            model.eval()
+            all_probs = {a: [] for a in aspect_cols}
+            all_trues = {a: [] for a in aspect_cols}
+            for batch in loader:
+                input_ids = batch["input_ids"].to(self.device)
+                attention_mask = batch["attention_mask"].to(self.device)
+                logits_list = model(input_ids, attention_mask)
+                labels = batch["labels"].numpy()
+                for idx, asp in enumerate(aspect_cols):
+                    masked = logits_list[idx].masked_fill(~valid_masks[idx].unsqueeze(0), -1e9)
+                    probs = F.softmax(masked, dim=-1).cpu().numpy()
+                    all_probs[asp].append(probs)
+                    all_trues[asp].append(labels[:, idx])
+            return (
+                {a: np.concatenate(all_trues[a], axis=0) for a in aspect_cols},
+                {a: np.concatenate(all_probs[a], axis=0) for a in aspect_cols},
+            )
+
+        def _fit_single_run(
+            self,
+            train_loader: DataLoader,
+            val_loader: DataLoader,
+            aic_per_aspect: Dict[str, Dict[str, Any]],
+            aspect_cols: List[str],
+            use_aic: bool,
+        ) -> Tuple[MultiTaskHoASAIndoBERT, Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+            torch.manual_seed(self.seed)
+            model = MultiTaskHoASAIndoBERT(
+                model_name=self.model_name,
+                num_aspects=len(aspect_cols),
+                num_classes=len(ASPECT_LABELS),
+            ).to(self.device)
+            criterion = MultiTaskHoASALoss(aic_per_aspect, aspect_cols, use_aic=use_aic).to(self.device)
+            optimizer = torch.optim.AdamW(model.parameters(), lr=self.lr, weight_decay=self.weight_decay)
+            total_steps = max(1, len(train_loader) * self.epochs)
+            scheduler = get_linear_schedule_with_warmup(
+                optimizer, num_warmup_steps=int(0.1 * total_steps), num_training_steps=total_steps
+            )
+
+            best_val_f1 = -1.0
+            best_state = None
+            for _ in range(self.epochs):
+                model.train()
+                for batch in train_loader:
+                    optimizer.zero_grad()
+                    logits_list = model(batch["input_ids"].to(self.device), batch["attention_mask"].to(self.device))
+                    loss = criterion(logits_list, batch["labels"].to(self.device))
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                    optimizer.step()
+                    scheduler.step()
+
+                y_val, p_val = self._predict(model, val_loader, aspect_cols, criterion.valid_masks)
+                val_metrics = compute_multitask_metrics(y_val, p_val, aspect_cols)
+                if val_metrics["joint_10aspect_macro_f1"] > best_val_f1:
+                    best_val_f1 = val_metrics["joint_10aspect_macro_f1"]
+                    best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+
+            if best_state is not None:
+                model.load_state_dict({k: v.to(self.device) for k, v in best_state.items()})
+            y_val, p_val = self._predict(model, val_loader, aspect_cols, criterion.valid_masks)
+            return model, y_val, p_val
+
+        def run(self, dataset, aic_per_aspect: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+            aspect_cols = dataset.aspect_cols
+            tokenizer = AutoTokenizer.from_pretrained(self.model_name)
+
+            tr_ds = _HoASAMultiTaskDataset(
+                dataset.train["text"].tolist(), self._extract_labels(dataset.train, aspect_cols), tokenizer, self.max_len
+            )
+            va_ds = _HoASAMultiTaskDataset(
+                dataset.val["text"].tolist(), self._extract_labels(dataset.val, aspect_cols), tokenizer, self.max_len
+            )
+            te_ds = _HoASAMultiTaskDataset(
+                dataset.test["text"].tolist(), self._extract_labels(dataset.test, aspect_cols), tokenizer, self.max_len
+            )
+            tr_loader = DataLoader(tr_ds, batch_size=self.batch_size, shuffle=True)
+            va_loader = DataLoader(va_ds, batch_size=self.batch_size, shuffle=False)
+            te_loader = DataLoader(te_ds, batch_size=self.batch_size, shuffle=False)
+
+            aic_model, y_val, p_aic_val = self._fit_single_run(tr_loader, va_loader, aic_per_aspect, aspect_cols, use_aic=True)
+            erm_model, _, p_erm_val = self._fit_single_run(tr_loader, va_loader, aic_per_aspect, aspect_cols, use_aic=False)
+
+            valid_masks = MultiTaskHoASALoss(aic_per_aspect, aspect_cols, use_aic=True).valid_masks.to(self.device)
+            y_test, p_aic_test = self._predict(aic_model, te_loader, aspect_cols, valid_masks)
+            _, p_erm_test = self._predict(erm_model, te_loader, aspect_cols, valid_masks)
+
+            weights = AnchorPreservingCalibrator.tune_weights_on_val(p_aic_val, p_erm_val, y_val, aspect_cols)
+            p_fused_test = AnchorPreservingCalibrator.blend(p_aic_test, p_erm_test, weights)
+
+            return {
+                "erm_anchor": compute_multitask_metrics(y_test, p_erm_test, aspect_cols),
+                "aic_multitask": compute_multitask_metrics(y_test, p_aic_test, aspect_cols),
+                "aic_anchor_fused": compute_multitask_metrics(y_test, p_fused_test, aspect_cols),
+                "anchor_weights": weights,
+            }

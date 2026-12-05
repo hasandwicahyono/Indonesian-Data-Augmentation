@@ -1152,7 +1152,3 @@ def generate_all_dynamic_tables(
     print("ALL IEEE ACCESS & TPAMI TABLES DYNAMICALLY GENERATED & SYNCHRONIZED!")
     print("=" * 85)
     return results
-
-
-if __name__ == "__main__":
-    generate_all_dynamic_tables()

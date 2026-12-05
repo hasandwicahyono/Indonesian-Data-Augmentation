@@ -2,10 +2,10 @@
 \toprule
 \textbf{Study / Source} & \textbf{Model Architecture \& Scale} & \textbf{Learning Paradigm \& Setting} & \textbf{Accuracy} & \textbf{Macro-F1} \\
 \midrule
-\multicolumn{5}{l}{\textbf{SmSA} --- \textit{Document-Level Sentiment Analysis} ($K = 3$, $IR = 5.59\times$)} \\
+\multicolumn{5}{l}{\textbf{SmSA:} \textit{Document-Level Sentiment Analysis} ($K = 3$, $IR = 5.59\times$)} \\
 \midrule
-Wilie et al. \cite{wilie2020indonlu} & IndoBERT-base (124M) & Supervised fine-tuning, IndoNLU benchmark split & --- & 0.8933$^\dagger$ \\
-Wilie et al. \cite{wilie2020indonlu} & IndoBERT-large (335M) & Supervised fine-tuning ($3\times$ parameter scale) & --- & 0.9251$^\dagger$ \\
+Wilie et al. \cite{wilie2020indonlu} & IndoBERT-base (124M) & Supervised fine-tuning, IndoNLU benchmark split & --- & 0.8773$^\dagger$ \\
+Wilie et al. \cite{wilie2020indonlu} & IndoBERT-large (335M) & Supervised fine-tuning ($3\times$ parameter scale) & --- & 0.9272$^\dagger$ \\
 Ahmadian et al. \cite{ahmadian2024hybrid} & IndoBERT + BiLSTM-Large & Supervised recurrent-transformer hybrid pipeline & --- & 0.9300$^\dagger$ \\
 Nasution et al. \cite{nasution2025benchmarking} & DeepSeek-R1 (32B) & Zero-shot chain-of-thought LLM reasoning & --- & 0.7960 \\
 Nasution et al. \cite{nasution2025benchmarking} & ChatGPT-4 ($\sim$1.8T) & Zero-shot prompt evaluation & --- & 0.8450 \\
@@ -15,11 +15,11 @@ Nasution et al. \cite{nasution2025benchmarking} & Human Baseline & Inter-annotat
 \textbf{This Work (Proposed)} & IndoBERT-base (124M) & \textbf{Prefix GPT-2 + COS-Manifold Filtering + AIC} & \textbf{93.60\%} & \textbf{0.9219} \\
 \textbf{This Work (Ensemble)} & Heterogeneous Ensemble (3 backbones) & \textbf{Consensus Dual-Space Filtering + Soft-Voting} & \textbf{94.00\%} & \textbf{0.9240} \\
 \midrule
-\multicolumn{5}{l}{\textbf{EmoT} --- \textit{Twitter Emotion Classification} ($K = 5$, $IR = 1.73\times$)} \\
+\multicolumn{5}{l}{\textbf{EmoT:} \textit{Twitter Emotion Classification} ($K = 5$, $IR = 1.73\times$)} \\
 \midrule
-Wilie et al. \cite{wilie2020indonlu} & IndoBERT-base (124M) & Supervised fine-tuning, IndoNLU benchmark split & --- & 0.7180$^\dagger$ \\
-Wilie et al. \cite{wilie2020indonlu} & IndoBERT-large (335M) & Supervised fine-tuning ($3\times$ parameter scale) & --- & 0.7223$^\dagger$ \\
-Koto et al. \cite{koto2020indolem} & IndoBERTweet (124M) & Supervised fine-tuning, in-domain Twitter pretraining & --- & 0.7710$^\dagger$ \\
+Wilie et al. \cite{wilie2020indonlu} & IndoBERT-base (124M) & Supervised fine-tuning, IndoNLU benchmark split & --- & 0.7548$^\dagger$ \\
+Wilie et al. \cite{wilie2020indonlu} & IndoBERT-large (335M) & Supervised fine-tuning ($3\times$ parameter scale) & --- & 0.7708$^\dagger$ \\
+Koto et al. \cite{koto2021indobertweet} & IndoBERTweet (124M) & Supervised fine-tuning, in-domain Twitter pretraining & --- & 0.7600$^\dagger$ \\
 Ahmadian et al. \cite{ahmadian2024hybrid} & Hybrid BiLSTM-Transformer & Supervised fine-tuning, Phase 1 & 78.00\% & --- \\
 Nasution et al. \cite{nasution2025benchmarking} & LLaMA-3.1 (70B) & Zero-shot instruction LLM reasoning & --- & 0.7810 \\
 Nasution et al. \cite{nasution2025benchmarking} & Human Baseline & Inter-annotator agreement upper bound & --- & 0.7720 \\
@@ -29,21 +29,20 @@ Nasution et al. \cite{nasution2025benchmarking} & Human Baseline & Inter-annotat
 \textbf{This Work (Proposed)} & IndoBERTweet (124M) & \textbf{Prefix GPT-2 + BLEU-Syntactic Lattice + AIC} & \textbf{78.41\%} & \textbf{0.7866} \\
 \textbf{This Work (Ensemble)} & Heterogeneous Ensemble (3 backbones) & \textbf{Consensus Multi-Model Filtering + Soft-Voting} & 78.18\% & \textbf{0.7862} \\
 \midrule
-\multicolumn{5}{l}{\textbf{HoASA} --- \textit{Hotel Aspect Sentiment Analysis} ($K = 3$, $IR = 67.43\times$)} \\
+\multicolumn{5}{l}{\textbf{HoASA:} \textit{Hotel Aspect Sentiment Analysis} ($K = 3$, $IR = 67.43\times$)} \\
 \midrule
-Wilie et al. \cite{wilie2020indonlu} & IndoBERT-base (124M) & Joint multi-aspect evaluation ($\sim$90\% unmentioned) & --- & 0.8998$^\dagger$ \\
-Purnomo \& Sutopo \cite{purnomo2024comparison} & IndoBERT (124M) & Joint multi-aspect classification & --- & 0.8980$^\dagger$ \\
+Wilie et al. \cite{wilie2020indonlu} & IndoBERT-base (124M) & Joint 10-aspect evaluation ($\sim$80\% unmentioned) & --- & 0.9207$^\dagger$ \\
 Dedicated Imbalance Baselines & WCE / Focal / LDAM / CB-Loss & Isolated general aspect sub-task ($IR=67.43\times$) & 81.12--94.06\% & 0.5870--0.6795 \\
 \midrule
 \textit{This Work (Baseline)} & IndoBERT-base (124M) & Standard ERM, isolated general aspect ($F_1(\text{neg})=0.50$) & \textbf{95.45\%} & 0.7834 \\
 \textbf{This Work (AIC Base)} & IndoBERT-base (124M) & \textbf{Pure Adaptive Logit Adjustment + Oversampling} & 94.76\% & \textbf{0.7059} \\
 \textbf{This Work (Proposed)} & IndoBERT-base (124M) & \textbf{Prefix GPT-2 + JAC-Syntactic Lattice + AIC} & 94.76\% & \textbf{0.6977} \\
 \midrule
-\multicolumn{5}{l}{\textbf{NusaX-Indonesian} --- \textit{Curated Sentiment Analysis} ($K = 3$, $IR = 1.61\times$)} \\
+\multicolumn{5}{l}{\textbf{NusaX-Indonesian:} \textit{Curated Sentiment Analysis} ($K = 3$, $IR = 1.61\times$)} \\
 \midrule
-Winata et al. \cite{winata2023nusax} & mBERT (178M) & Supervised multilingual fine-tuning, official test split & --- & 0.8460 \\
-Winata et al. \cite{winata2023nusax} & IndoBERT-base (124M) & Supervised fine-tuning, official test split & --- & 0.8920 \\
-Winata et al. \cite{winata2023nusax} & XLM-RoBERTa-large (560M) & Supervised multilingual scaling ($4.5\times$ parameter scale) & --- & 0.8960 \\
+Winata et al. \cite{winata2023nusax} & mBERT (178M) & Supervised multilingual fine-tuning, official test split & --- & 0.7800 \\
+Winata et al. \cite{winata2023nusax} & IndoBERT-base (124M) & Supervised fine-tuning, official test split & --- & 0.9000 \\
+Winata et al. \cite{winata2023nusax} & XLM-RoBERTa-large (560M) & Supervised multilingual scaling ($4.5\times$ parameter scale) & --- & 0.9160 \\
 Cahyawijaya et al. \cite{cahyawijaya2023nusacrowd} & GPT-3 (text-davinci-003, 175B) & Zero-shot cross-lingual prompt evaluation & --- & 0.8240 \\
 \midrule
 \textit{This Work (Baseline)} & IndoBERT-base (124M) & Standard ERM (Cross-Entropy), official test split & 90.50\% & 0.8958 \\
