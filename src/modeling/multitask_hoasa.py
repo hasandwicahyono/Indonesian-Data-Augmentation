@@ -111,9 +111,17 @@ def compute_multitask_metrics(
         f1_list.append(macro)
         acc_list.append(acc)
 
+    all_true = np.concatenate([y_true_dict[asp] for asp in aspect_cols], axis=0)
+    all_pred = np.concatenate([probs_dict[asp].argmax(axis=1) for asp in aspect_cols], axis=0)
+    pooled_present = sorted(list(set(all_true.tolist())))
+    pooled_macro, pooled_acc, pooled_pc = _macro_f1_single(all_true, all_pred, valid_classes=pooled_present)
+
     return {
         "joint_10aspect_macro_f1": float(np.mean(f1_list)),
         "joint_10aspect_accuracy": float(np.mean(acc_list)),
+        "pooled_macro_f1": pooled_macro,
+        "pooled_accuracy": pooled_acc,
+        "pooled_per_class_f1": pooled_pc,
         "general_macro_f1": per_aspect["general"]["macro_f1"] if "general" in per_aspect else None,
         "general_per_class_f1": per_aspect["general"]["per_class_f1"] if "general" in per_aspect else None,
         "per_aspect": per_aspect,
